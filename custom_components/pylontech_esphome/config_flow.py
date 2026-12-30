@@ -15,20 +15,27 @@ from homeassistant.const import CONF_DEVICE, CONF_HOST, CONF_PORT, CONF_SCAN_INT
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
+from serial.tools import list_ports
 from yarl import URL
 
 from .bridge import PylontechBridge, PylontechConnectionError
 from .dashboard import async_create_dashboard, request_dashboard
 from .const import (
     CONF_CELL_SENSORS,
+    CONF_CONNECTION_TYPE,
     CONF_CREATE_DASHBOARD,
     CONF_ENCRYPTION_KEY,
     CONF_PROXY_NAME,
+    CONF_SERIAL_PORT,
     CONF_SYNC_TIME,
+    CONNECTION_RS232,
+    CONNECTION_TCP,
     DEFAULT_PORT,
     DEFAULT_PROXY_NAME,
     DEFAULT_SCAN_INTERVAL,
@@ -36,6 +43,7 @@ from .const import (
     LOGGER,
     MIN_SCAN_INTERVAL,
 )
+from .serial_bridge import PylontechSerialBridge
 
 # ESPHome exposes each serial_proxy port to the `usb` integration as
 # `esphome-hass://esphome/<esphome_entry_id>?port_name=<name>` (HA >= 2026.9).
@@ -55,16 +63,42 @@ STEP_MANUAL_SCHEMA = vol.Schema(
     }
 )
 
+STEP_CONNECTION_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_CONNECTION_TYPE, default=CONNECTION_TCP): SelectSelector(
+            SelectSelectorConfig(
+                options=[CONNECTION_TCP, CONNECTION_RS232],
+                translation_key=CONF_CONNECTION_TYPE,
+            )
+        ),
+    }
+)
+
 
 class PylontechConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle the UI setup: pick a discovered ESPHome serial port, or enter it by hand."""
+    """Handle the UI setup: TCP ESPHome bridge or a local RS232 port."""
 
     VERSION = 1
 
     def __init__(self) -> None:
         self._ports: dict[str, str] | None = None
+        self._local_ports: dict[str, str] | None = None
+        self._local_port_serials: dict[str, str] = {}
 
     async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Pick the connection type; TCP stays the default."""
+        if user_input is not None:
+            if user_input[CONF_CONNECTION_TYPE] == CONNECTION_RS232:
+                return await self.async_step_rs232()
+            return await self.async_step_tcp()
+        return self.async_show_form(
+            step_id="user",
+            data_schema=STEP_CONNECTION_SCHEMA,
+        )
+
+    async def async_step_tcp(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Offer the discovered ESPHome serial ports, or fall back to manual entry."""
@@ -97,7 +131,7 @@ class PylontechConfigFlow(ConfigFlow, domain=DOMAIN):
 
         options = {**self._ports, MANUAL_CHOICE: "Enter connection details manually..."}
         return self.async_show_form(
-            step_id="user",
+            step_id="tcp",
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_DEVICE): vol.In(options),
@@ -135,6 +169,69 @@ class PylontechConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def async_step_rs232(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Pick a local RS232 port from the ports offered by the system."""
+        if self._local_ports is None:
+            self._local_ports = await self._scan_local_serial_ports()
+        if not self._local_ports:
+            return await self.async_step_rs232_manual()
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            choice = user_input[CONF_SERIAL_PORT]
+            if choice == MANUAL_CHOICE:
+                return await self.async_step_rs232_manual()
+            result, error = await self._validate_and_create_serial(
+                choice,
+                self._local_port_serials.get(choice),
+                create_dashboard=user_input.get(CONF_CREATE_DASHBOARD, False),
+            )
+            if result is not None:
+                return result
+            errors["base"] = error
+
+        options = {**self._local_ports, MANUAL_CHOICE: "Enter serial port path manually..."}
+        return self.async_show_form(
+            step_id="rs232",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_SERIAL_PORT): vol.In(options),
+                    vol.Optional(CONF_CREATE_DASHBOARD, default=False): bool,
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_rs232_manual(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Enter a serial port path directly (e.g. /dev/ttyUSB0)."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            serial_port = user_input[CONF_SERIAL_PORT].strip()
+            result, error = await self._validate_and_create_serial(
+                serial_port,
+                None,
+                create_dashboard=user_input.get(CONF_CREATE_DASHBOARD, False),
+            )
+            if result is not None:
+                return result
+            errors["base"] = error
+
+        return self.async_show_form(
+            step_id="rs232_manual",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_SERIAL_PORT): str,
+                    vol.Optional(CONF_CREATE_DASHBOARD, default=False): bool,
+                }
+            ),
+            errors=errors,
+        )
+
     # --- helpers ------------------------------------------------------
 
     async def _scan_esphome_ports(self) -> dict[str, str]:
@@ -161,6 +258,51 @@ class PylontechConfigFlow(ConfigFlow, domain=DOMAIN):
             if esp is not None:
                 label = f"{esp.title}: {label}"
             out[url] = label
+        return out
+
+    async def _scan_local_serial_ports(self) -> dict[str, str]:
+        """Return ``{device path: label}`` for all local serial ports on the host."""
+        out: dict[str, str] = {}
+        self._local_port_serials = {}
+
+        def add_port(
+            device: str | None,
+            description: str | None = None,
+            serial_number: str | None = None,
+        ) -> None:
+            if not device or device.startswith(f"{ESPHOME_URL_SCHEME}://"):
+                return
+            desc = (description or "").strip()
+            label = f"{desc} ({device})" if desc and desc != device else device
+            out.setdefault(device, label)
+            if serial_number:
+                self._local_port_serials.setdefault(device, serial_number)
+
+        # Home Assistant's USB discovery knows friendly names and serial numbers.
+        try:
+            ha_ports = await async_scan_serial_ports(self.hass)
+        except Exception:  # noqa: BLE001 - `usb` not set up, scan failed, etc.
+            LOGGER.debug("Home Assistant serial port scan unavailable", exc_info=True)
+            ha_ports = []
+        for port in ha_ports:
+            add_port(port.device, port.description, port.serial_number)
+
+        # Also ask the OS directly (pyserial) so every serial interface present
+        # on the host is selectable, not only those registered by HA's USB scan.
+        try:
+            host_ports = await self.hass.async_add_executor_job(list_ports.comports)
+        except Exception:  # noqa: BLE001 - OS scan failed
+            LOGGER.debug("pyserial port scan failed", exc_info=True)
+            host_ports = []
+        for port in host_ports:
+            description = getattr(port, "description", None) or getattr(
+                port, "product", None
+            )
+            add_port(
+                getattr(port, "device", None),
+                description,
+                getattr(port, "serial_number", None),
+            )
         return out
 
     def _resolve_esphome(
@@ -215,6 +357,7 @@ class PylontechConfigFlow(ConfigFlow, domain=DOMAIN):
             self._async_abort_entries_match({CONF_HOST: host})
 
         data: dict[str, Any] = {
+            CONF_CONNECTION_TYPE: CONNECTION_TCP,
             CONF_HOST: host,
             CONF_PORT: api_port,
             CONF_ENCRYPTION_KEY: encryption_key or "",
@@ -227,6 +370,43 @@ class PylontechConfigFlow(ConfigFlow, domain=DOMAIN):
             request_dashboard(self.hass, host)
         return (
             self.async_create_entry(title=f"Pylontech ({host})", data=data),
+            "",
+        )
+
+    async def _validate_and_create_serial(
+        self,
+        serial_port: str,
+        serial_number: str | None,
+        *,
+        create_dashboard: bool = False,
+    ) -> tuple[ConfigFlowResult | None, str]:
+        """Open the local serial port once to check it, then create the entry."""
+        if not serial_port:
+            return None, "cannot_connect"
+        bridge = PylontechSerialBridge(serial_port)
+        try:
+            await bridge.async_start()
+        except PylontechConnectionError:
+            return None, "cannot_connect"
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("Unexpected error validating Pylontech RS232 port")
+            return None, "unknown"
+        finally:
+            await bridge.async_stop()
+
+        unique_part = (serial_number or "").strip() or serial_port
+        await self.async_set_unique_id(f"rs232:{unique_part}")
+        self._abort_if_unique_id_configured()
+        self._async_abort_entries_match({CONF_SERIAL_PORT: serial_port})
+
+        data: dict[str, Any] = {
+            CONF_CONNECTION_TYPE: CONNECTION_RS232,
+            CONF_SERIAL_PORT: serial_port,
+        }
+        if create_dashboard:
+            request_dashboard(self.hass, serial_port)
+        return (
+            self.async_create_entry(title=f"Pylontech ({serial_port})", data=data),
             "",
         )
 

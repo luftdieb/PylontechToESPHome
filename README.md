@@ -52,6 +52,10 @@ updated.
 | **ESPHome** | **2026.3.0 or newer** (for `serial_proxy`). The *ESPHome Device Builder* app in Home Assistant is fine. |
 | **Home Assistant** | **2026.9 or newer**. On 2026.11+ the built-in Marketplace makes installing the integration a click. |
 
+> **No ESP?** You can also connect the battery's Console port directly to a
+> serial port (USB-RS232 adapter) on the Home Assistant host. See
+> [Direct RS232](#direct-rs232-alternative-to-esphome) under Part 3.
+
 ### Console pinout
 
 Plug into the port labelled **Console**, not RS485 or CAN. On a multi-module
@@ -197,6 +201,9 @@ Assistant `config/custom_components/` folder, then restart.
 > Needs Home Assistant **2026.9** or newer.
 
 **Settings → Devices & services → Add integration → “Pylontech (ESPHome bridge)”**.
+Keep **Connection type** on **TCP (ESPHome bridge)** (the default) and submit;
+for a direct serial connection choose **RS232 (local serial port)** instead
+(see [Direct RS232](#direct-rs232-alternative-to-esphome) below).
 
 **If you adopted the ESP in the ESPHome integration** (Part 1, step 6), its
 serial port is offered in a dropdown — pick
@@ -219,12 +226,26 @@ use.
 
 That's it — nothing else is configured on the ESP.
 
+### Direct RS232 (alternative to ESPHome)
+
+Instead of an ESPHome bridge, the Pylontech Console port can be wired to a
+serial port on the Home Assistant host (for example a USB-RS232 adapter).
+Use the same Console pinout as above; the console runs at **115200 baud,
+8 data bits, no parity, 1 stop bit, no flow control**.
+
+**Settings → Devices & services → Add integration → “Pylontech (ESPHome
+bridge)”**, choose **RS232 (local serial port)**, then pick the local serial
+port offered by the system (e.g. `USB-Serial Adapter (/dev/ttyUSB0)`). If the
+port is not listed, choose manual entry and enter its device path directly.
+No encryption key, ESPHome device or TCP host is needed for this connection
+type.
+
 **Did it work?** Within a minute you should see a new **Pylontech** device with
 ~15 sensors (State of charge, Voltage, Power, Cell health …) plus one **Battery
-N** sub-device per module. If it says *"Failed to connect"*, check the IP and
-that the encryption key matches exactly; if the device appears but everything
-is *Unavailable*, the ESP isn't talking to the battery yet — see
-[Troubleshooting](#troubleshooting).
+N** sub-device per module. If it says *"Failed to connect"*, check the TCP host
+and encryption key (or that the selected serial port is accessible); if the
+device appears but everything is *Unavailable*, the bridge isn't talking to
+the battery yet — see [Troubleshooting](#troubleshooting).
 
 ---
 

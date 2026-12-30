@@ -2,6 +2,13 @@
   "config": {
     "step": {
       "user": {
+        "title": "Add a Pylontech connection",
+        "description": "Choose how Home Assistant reaches the Pylontech console. TCP uses an ESPHome serial bridge; RS232 uses a local serial port on the Home Assistant host.",
+        "data": {
+          "connection_type": "Connection type"
+        }
+      },
+      "tcp": {
         "title": "Add a Pylontech serial bridge",
         "description": "Pick the ESPHome serial port wired to your Pylontech console and enter its API encryption key. Host and API port are taken from the ESPHome device. Choose manual entry if it isn't listed.",
         "data": {
@@ -30,6 +37,30 @@
           "port": "ESPHome native API port (default 6053)",
           "proxy_name": "The `name:` of the serial_proxy in the ESPHome config"
         }
+      },
+      "rs232": {
+        "title": "Connect via RS232",
+        "description": "Pick the local serial port wired to the Pylontech console. The console runs at 115200 baud, 8 data bits, no parity, 1 stop bit and no flow control.",
+        "data": {
+          "serial_port": "Serial port",
+          "create_dashboard": "Save a ready-made dashboard"
+        },
+        "data_description": {
+          "serial_port": "Local serial port offered by the system (e.g. /dev/ttyUSB0)",
+          "create_dashboard": "Saves a Pylontech dashboard (battery card, energy, balance and history) as a YAML file in your config folder, with a notification on how to add it."
+        }
+      },
+      "rs232_manual": {
+        "title": "Enter serial port",
+        "description": "Enter the path of the local serial port wired to the Pylontech console. The console runs at 115200 baud, 8 data bits, no parity, 1 stop bit and no flow control.",
+        "data": {
+          "serial_port": "Serial port path",
+          "create_dashboard": "Save a ready-made dashboard"
+        },
+        "data_description": {
+          "serial_port": "Local serial device path (e.g. /dev/ttyUSB0)",
+          "create_dashboard": "Saves a Pylontech dashboard (battery card, energy, balance and history) as a YAML file in your config folder, with a notification on how to add it."
+        }
       }
     },
     "error": {
@@ -38,6 +69,14 @@
     },
     "abort": {
       "already_configured": "This device is already configured"
+    }
+  },
+  "selector": {
+    "connection_type": {
+      "options": {
+        "tcp": "TCP (ESPHome bridge)",
+        "rs232": "RS232 (local serial port)"
+      }
     }
   },
   "options": {

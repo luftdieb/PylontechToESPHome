@@ -120,7 +120,10 @@ def async_register_services(hass: HomeAssistant) -> None:
     )
     async def _wake(call: ServiceCall) -> ServiceResponse:
         coordinator = _resolve_coordinator(call)
-        await coordinator.bridge.async_wake()
+        try:
+            await coordinator.bridge.async_wake()
+        except PylontechConnectionError as err:
+            raise ServiceValidationError(str(err)) from err
         try:
             reply = await coordinator.bridge.async_command(
                 "pwrsys", timeout=COMMAND_TIMEOUT

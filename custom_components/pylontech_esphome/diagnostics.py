@@ -9,7 +9,12 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import PylontechConfigEntry
-from .const import CONF_ENCRYPTION_KEY
+from .const import (
+    CONF_CONNECTION_TYPE,
+    CONF_ENCRYPTION_KEY,
+    CONF_SERIAL_PORT,
+    CONNECTION_TCP,
+)
 
 TO_REDACT = {CONF_ENCRYPTION_KEY}
 
@@ -22,6 +27,8 @@ async def async_get_config_entry_diagnostics(
     return {
         "entry_data": async_redact_data(dict(entry.data), TO_REDACT),
         "options": dict(entry.options),
+        "connection_type": entry.data.get(CONF_CONNECTION_TYPE, CONNECTION_TCP),
+        "serial_port": entry.data.get(CONF_SERIAL_PORT),
         "bridge_available": coordinator.bridge.available,
         "high_voltage": coordinator.hv,
         "info": coordinator.info,

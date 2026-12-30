@@ -1,8 +1,9 @@
-"""Runtime link to the Pylontech console via an ESPHome ``serial_proxy`` port.
+"""Runtime link to the Pylontech console.
 
-Owns a persistent, auto-reconnecting :class:`aioesphomeapi.APIClient`, keeps the
-serial stream subscribed, and turns "send a console command, read its reply"
-into a single awaitable.
+Two transports share the command framing in :class:`PylontechBridgeBase`:
+an ESPHome ``serial_proxy`` port over the network (``PylontechBridge``) and a
+serial port attached directly to the Home Assistant host
+(``PylontechSerialBridge``).
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import datetime
+from typing import Any
 
 from aioesphomeapi import APIClient, DeviceInfo, ReconnectLogic
 from aioesphomeapi.core import APIConnectionError
@@ -22,7 +24,106 @@ class PylontechConnectionError(Exception):
     """Raised when the bridge cannot be reached or the port is missing."""
 
 
-class PylontechBridge:
+class PylontechBridgeBase:
+    """Shared command/response handling for the Pylontech console links."""
+
+    def __init__(self, host: str, sync_time: bool = False) -> None:
+        self._host = host
+        self._sync_time = sync_time
+        self._buf = bytearray()
+        self._lock = asyncio.Lock()
+        self._connected = asyncio.Event()
+
+    @property
+    def host(self) -> str:
+        return self._host
+
+    @property
+    def available(self) -> bool:
+        return self._connected.is_set()
+
+    async def async_start(self) -> None:
+        raise NotImplementedError
+
+    async def async_stop(self) -> None:
+        raise NotImplementedError
+
+    async def async_command(self, command: str, timeout: float = 6.0) -> str:
+        """Send ``command`` and return the raw console reply text."""
+        if not self.available:
+            raise PylontechConnectionError("bridge not connected")
+        async with self._lock:
+            return await self._raw_command(command, timeout)
+
+    async def async_commands(
+        self, commands: list[str], timeout: float = 6.0
+    ) -> list[str]:
+        """Run several commands back-to-back under one lock (no poll in between)."""
+        if not self.available:
+            raise PylontechConnectionError("bridge not connected")
+        async with self._lock:
+            return [await self._raw_command(cmd, timeout) for cmd in commands]
+
+    async def async_set_time(self, when: datetime) -> str:
+        """Set the battery RTC. Returns the console's reply text."""
+        reply = await self.async_command(protocol.format_set_time(when), timeout=6.0)
+        if not protocol.command_ok(reply):
+            raise PylontechConnectionError(f"battery rejected time set: {reply.strip()}")
+        return reply
+
+    async def async_wake(self) -> None:
+        raise NotImplementedError
+
+    def _feed(self, data: bytes) -> None:
+        self._buf.extend(data)
+
+    async def _write(self, data: bytes) -> None:
+        raise NotImplementedError
+
+    async def _login_and_sync(self) -> None:
+        """Best-effort console login and optional RTC sync after connecting."""
+        try:
+            async with self._lock:
+                await self._raw_command(LOGIN_COMMAND, timeout=4.0)
+                if self._sync_time:
+                    await self._raw_command(
+                        protocol.format_set_time(datetime.now()), timeout=4.0
+                    )
+        except Exception as err:  # noqa: BLE001 - best effort
+            LOGGER.debug("%s: login/time-sync failed: %s", self._host, err)
+
+    async def _raw_command(self, command: str, timeout: float) -> str:
+        loop = asyncio.get_running_loop()
+        self._buf.clear()
+        await self._write((command + "\r\n").encode("ascii"))
+        deadline = loop.time() + timeout
+        seen = 0
+        idle_since = loop.time()
+        text = ""
+        while loop.time() < deadline:
+            await asyncio.sleep(0.15)
+            text = bytes(self._buf).decode("ascii", "replace")
+            if protocol.response_complete(text):
+                break
+            if len(self._buf) != seen:
+                seen = len(self._buf)
+                idle_since = loop.time()
+            elif seen and loop.time() - idle_since > 0.6:
+                break  # stream went quiet -> assume complete
+        else:
+            text = bytes(self._buf).decode("ascii", "replace")
+        LOGGER.debug(
+            "%s: %r -> %d bytes%s: %r",
+            self._host,
+            command,
+            len(text),
+            "" if protocol.response_complete(text) else " (incomplete)",
+            text[:300],
+        )
+        return text
+
+
+class PylontechBridge(PylontechBridgeBase):
     """Talk to one Pylontech stack through one ESPHome serial_proxy port."""
 
     def __init__(
@@ -33,25 +134,13 @@ class PylontechBridge:
         proxy_name: str,
         sync_time: bool = False,
     ) -> None:
-        self._host = host
+        super().__init__(host, sync_time=sync_time)
         self._proxy_name = proxy_name
-        self._sync_time = sync_time
         self._client = APIClient(host, port, None, noise_psk=encryption_key)
         self._reconnect: ReconnectLogic | None = None
         self._instance: int | None = None
-        self._buf = bytearray()
-        self._lock = asyncio.Lock()
-        self._connected = asyncio.Event()
         self._unsub_data: Callable[[], None] | None = None
         self.esphome_device_info: DeviceInfo | None = None
-
-    @property
-    def host(self) -> str:
-        return self._host
-
-    @property
-    def available(self) -> bool:
-        return self._connected.is_set() and self._instance is not None
 
     async def async_start(self) -> None:
         """Connect (with retry) and wait for the first successful handshake."""
@@ -74,10 +163,12 @@ class PylontechBridge:
             ) from err
 
     async def async_stop(self) -> None:
+        self._connected.clear()
         if self._reconnect is not None:
             await self._reconnect.stop()
             self._reconnect = None
         self._clear_data_sub()
+        self._instance = None
         try:
             await self._client.disconnect()
         except APIConnectionError:
@@ -104,15 +195,7 @@ class PylontechBridge:
         self._client.serial_proxy_subscribe(self._instance)
         await asyncio.sleep(0.3)
 
-        try:
-            async with self._lock:
-                await self._raw_command(LOGIN_COMMAND, timeout=4.0)
-                if self._sync_time:
-                    await self._raw_command(
-                        protocol.format_set_time(datetime.now()), timeout=4.0
-                    )
-        except Exception as err:  # noqa: BLE001 - best effort
-            LOGGER.debug("%s: login/time-sync failed: %s", self._host, err)
+        await self._login_and_sync()
 
         self._connected.set()
         LOGGER.debug("%s: bridge ready (serial_proxy instance %d)", self._host, self._instance)
@@ -134,34 +217,20 @@ class PylontechBridge:
     async def _on_connect_error(self, err: Exception) -> None:
         LOGGER.debug("%s: connect error: %s", self._host, err)
 
-    def _on_data(self, msg) -> None:
+    def _on_data(self, msg: Any) -> None:
         if msg.instance == self._instance:
-            self._buf.extend(msg.data)
+            self._feed(msg.data)
 
     # --- command / response ------------------------------------------
 
-    async def async_command(self, command: str, timeout: float = 6.0) -> str:
-        """Send ``command`` and return the raw console reply text."""
-        if not self.available:
+    async def _write(self, data: bytes) -> None:
+        if self._instance is None:
             raise PylontechConnectionError("bridge not connected")
-        async with self._lock:
-            return await self._raw_command(command, timeout)
-
-    async def async_commands(
-        self, commands: list[str], timeout: float = 6.0
-    ) -> list[str]:
-        """Run several commands back-to-back under one lock (no poll in between)."""
-        if not self.available:
-            raise PylontechConnectionError("bridge not connected")
-        async with self._lock:
-            return [await self._raw_command(cmd, timeout) for cmd in commands]
-
-    async def async_set_time(self, when: datetime) -> str:
-        """Set the battery RTC. Returns the console's reply text."""
-        reply = await self.async_command(protocol.format_set_time(when), timeout=6.0)
-        if not protocol.command_ok(reply):
-            raise PylontechConnectionError(f"battery rejected time set: {reply.strip()}")
-        return reply
+        try:
+            self._client.serial_proxy_write(self._instance, data)
+        except APIConnectionError as err:
+            self._connected.clear()
+            raise PylontechConnectionError(str(err)) from err
 
     async def async_wake(self) -> None:
         """Nudge a silent battery: drop the console to 1200 baud, send the
@@ -173,7 +242,7 @@ class PylontechBridge:
             LOGGER.info("%s: sending 1200-baud wake frame", self._host)
             self._client.serial_proxy_configure(self._instance, WAKE_BAUD)
             await asyncio.sleep(0.5)
-            self._client.serial_proxy_write(self._instance, protocol.WAKE_FRAME)
+            await self._write(protocol.WAKE_FRAME)
             await asyncio.sleep(1.0)  # let the 22-byte frame clock out at 1200 baud
             self._client.serial_proxy_configure(self._instance, CONSOLE_BAUD)
             await asyncio.sleep(0.5)
@@ -186,36 +255,3 @@ class PylontechBridge:
                 await self._raw_command(LOGIN_COMMAND, timeout=4.0)
             except Exception as err:  # noqa: BLE001 - best effort
                 LOGGER.debug("%s: post-wake login failed: %s", self._host, err)
-
-    async def _raw_command(self, command: str, timeout: float) -> str:
-        assert self._instance is not None
-        loop = asyncio.get_running_loop()
-        self._buf.clear()
-        self._client.serial_proxy_write(
-            self._instance, (command + "\r\n").encode("ascii")
-        )
-        deadline = loop.time() + timeout
-        seen = 0
-        idle_since = loop.time()
-        text = ""
-        while loop.time() < deadline:
-            await asyncio.sleep(0.15)
-            text = bytes(self._buf).decode("ascii", "replace")
-            if protocol.response_complete(text):
-                break
-            if len(self._buf) != seen:
-                seen = len(self._buf)
-                idle_since = loop.time()
-            elif seen and loop.time() - idle_since > 0.6:
-                break  # stream went quiet -> assume complete
-        else:
-            text = bytes(self._buf).decode("ascii", "replace")
-        LOGGER.debug(
-            "%s: %r -> %d bytes%s: %r",
-            self._host,
-            command,
-            len(text),
-            "" if protocol.response_complete(text) else " (incomplete)",
-            text[:300],
-        )
-        return text

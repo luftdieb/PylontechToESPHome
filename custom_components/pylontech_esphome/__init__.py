@@ -16,12 +16,16 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
-from .bridge import PylontechBridge
+from .bridge import PylontechBridge, PylontechBridgeBase
 from .const import (
     CONF_CELL_SENSORS,
+    CONF_CONNECTION_TYPE,
     CONF_ENCRYPTION_KEY,
     CONF_PROXY_NAME,
+    CONF_SERIAL_PORT,
     CONF_SYNC_TIME,
+    CONNECTION_RS232,
+    CONNECTION_TCP,
     DEFAULT_PORT,
     DEFAULT_PROXY_NAME,
     DEFAULT_SCAN_INTERVAL,
@@ -32,6 +36,7 @@ from .coordinator import STORE_VERSION, PylontechDataUpdateCoordinator
 from .dashboard import async_create_dashboard, take_dashboard_request
 from .entity import module_numbers
 from .frontend import async_register_frontend
+from .serial_bridge import PylontechSerialBridge
 from .services import async_register_services
 
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
@@ -41,13 +46,21 @@ type PylontechConfigEntry = ConfigEntry[PylontechDataUpdateCoordinator]
 
 async def async_setup_entry(hass: HomeAssistant, entry: PylontechConfigEntry) -> bool:
     """Set up Pylontech from a config entry."""
-    bridge = PylontechBridge(
-        entry.data[CONF_HOST],
-        entry.data.get(CONF_PORT, DEFAULT_PORT),
-        entry.data[CONF_ENCRYPTION_KEY],
-        entry.data.get(CONF_PROXY_NAME, DEFAULT_PROXY_NAME),
-        sync_time=entry.options.get(CONF_SYNC_TIME, False),
-    )
+    connection_type = entry.data.get(CONF_CONNECTION_TYPE, CONNECTION_TCP)
+    bridge: PylontechBridgeBase
+    if connection_type == CONNECTION_RS232:
+        bridge = PylontechSerialBridge(
+            entry.data[CONF_SERIAL_PORT],
+            sync_time=entry.options.get(CONF_SYNC_TIME, False),
+        )
+    else:
+        bridge = PylontechBridge(
+            entry.data[CONF_HOST],
+            entry.data.get(CONF_PORT, DEFAULT_PORT),
+            entry.data[CONF_ENCRYPTION_KEY],
+            entry.data.get(CONF_PROXY_NAME, DEFAULT_PROXY_NAME),
+            sync_time=entry.options.get(CONF_SYNC_TIME, False),
+        )
     scan_interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
     coordinator = PylontechDataUpdateCoordinator(hass, entry, bridge, scan_interval)
     await coordinator.async_config_entry_first_refresh()
@@ -69,7 +82,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: PylontechConfigEntry) ->
     except Exception as err:  # noqa: BLE001 - never let the card stop the integration
         LOGGER.warning("Could not register the bundled battery card: %s", err)
 
-    if take_dashboard_request(hass, entry.data[CONF_HOST]):
+    dashboard_key = (
+        entry.data.get(CONF_HOST)
+        if connection_type == CONNECTION_TCP
+        else entry.data.get(CONF_SERIAL_PORT)
+    )
+    if dashboard_key and take_dashboard_request(hass, dashboard_key):
         # Ticked in the setup form. The entities are registered by now; wait
         # for HA to finish starting so the dashboards component is ready.
         async def _create_dashboard(_hass: HomeAssistant) -> None:

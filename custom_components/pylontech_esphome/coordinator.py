@@ -15,7 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from . import issues, protocol
-from .bridge import PylontechBridge, PylontechConnectionError
+from .bridge import PylontechBridgeBase, PylontechConnectionError
 from .const import (
     COMMAND_TIMEOUT,
     CONF_CELL_SENSORS,
@@ -58,7 +58,7 @@ class PylontechDataUpdateCoordinator(DataUpdateCoordinator[PylontechData]):
         self,
         hass: HomeAssistant,
         entry: ConfigEntry,
-        bridge: PylontechBridge,
+        bridge: PylontechBridgeBase,
         scan_interval: int,
     ) -> None:
         super().__init__(
